@@ -706,6 +706,24 @@ ipsec_sniff() {
 }
 
 ipsec_import() {
+    # a .mobileconfig profile is handled by the x509 program
+    case " ${*} " in
+	*.mobileconfig\ *)
+	    local arg
+	    local nssdir="${IPSEC_NSSDIR}"
+	    local profile=""
+	    while [ ${#} -gt 0 ]; do
+		case "${1}" in
+		    -d|--nssdir) nssdir="${2}" ; shift ;;
+		    *.mobileconfig) profile="${1}" ;;
+		esac
+		shift
+	    done
+	    exec ${dry_run} "${IPSEC_EXECDIR}/x509" import --nssdir "${nssdir}" "${profile}"
+	    # exec failed?
+	    exit $?
+	    ;;
+    esac
     if [ -z "${1}" ]; then
 	echo "Usage: ipsec import [--nssdir ${IPSEC_NSSDIR}] /path/to/pkcs.12" >&2
 	exit 1
@@ -1081,6 +1099,12 @@ while [ ${#} -gt 0 ]; do
 	letsencrypt)
 	    shift
 	    exec ${dry_run} "${IPSEC_EXECDIR}/letsencrypt" "${@}"
+	    # exec failed?
+	    exit $?
+	    ;;
+	x509)
+	    shift
+	    exec ${dry_run} "${IPSEC_EXECDIR}/x509" "${@}"
 	    # exec failed?
 	    exit $?
 	    ;;

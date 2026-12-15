@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE refentry PUBLIC "-//OASIS//DTD DocBook XML V4.5//EN"
+"http://www.oasis-open.org/docbook/xml/4.5/docbookx.dtd"
+[<!ENTITY % entities SYSTEM "entities.xml">%entities;]>
+<refentry>
+  <refmeta>
+    <refentrytitle>IPSEC-X509</refentrytitle>
+    <manvolnum>8</manvolnum>
+    <refmiscinfo class='date'>14 December 2026</refmiscinfo>
+    <refmiscinfo class="source">Libreswan</refmiscinfo>
+    <refmiscinfo class="version">@@IPSECVERSION@@</refmiscinfo>
+    <refmiscinfo class="manual">Executable programs</refmiscinfo>
+  </refmeta>
+  <refnamediv id='name'>
+    <refname>ipsec-x509</refname>
+    <refpurpose>create a CA, server and user certificates and VPN profiles</refpurpose>
+  </refnamediv>
+  <refsynopsisdiv id='synopsis'>
+    <cmdsynopsis>
+      <command>ipsec x509</command>
+      <arg choice='plain'>setup | init-ca | server | user | revoke | crl | list</arg>
+      <arg choice='opt'>--dir <replaceable>directory</replaceable></arg>
+      <arg choice='opt'>--ca-name <replaceable>name</replaceable></arg>
+      <arg choice='opt'>...</arg>
+    </cmdsynopsis>
+  </refsynopsisdiv>
+  <refsect1 id='description'>
+    <title>DESCRIPTION</title>
+    <para>
+      <command>ipsec x509</command> sets up a certificate based IKEv2
+      road warrior VPN. The CA uses ECDSA P-521, server and user
+      certificates use ECDSA P-384. State is kept in
+      <filename>@@IPSEC_CONFDDIR@@/x509</filename> unless
+      <option>--dir</option> is given. It requires the python3
+      <emphasis>cryptography</emphasis> module.
+    </para>
+  </refsect1>
+  <refsect1 id='commands'>
+    <title>COMMANDS</title>
+    <variablelist>
+      <varlistentry><term><option>setup</option></term><listitem><para>
+        Interactive setup, also started by running
+        <command>ipsec x509</command> without a command. It asks for the
+        organization, the server FQDN (defaulting to this host's), the
+        server addresses, the v4 and v6 address pools, the internal DNS
+        server addresses, the internal domain names and optional first
+        users, then creates the CA (if missing), the server certificate
+        and the configuration. Press return to accept each default.
+      </para></listitem></varlistentry>
+      <varlistentry><term><option>init-ca</option></term><listitem><para>
+        Create the CA (<option>--cn</option>, <option>--org</option>,
+        <option>--days</option>) and import it
+        into NSS.
+      </para></listitem></varlistentry>
+      <varlistentry><term><option>server</option> <replaceable>fqdn</replaceable></term><listitem><para>
+        Create the server certificate, import it into NSS and write
+        <filename>@@IPSEC_CONFDDIR@@/vpnserver.conf</filename>
+        (<option>--conf</option>) with <literal>ipsec-interface=yes</literal>
+        and <literal>rightaddresspool</literal>
+        (<option>--pool</option>, default 100.64.1.0/24;
+        <option>--dns</option>). A source NAT rule translating the pool to
+        the server address (<option>--address</option>,
+        <option>--nat-address</option>) is written as an nftables file
+        (<option>--nat-conf</option>, default
+        <filename>@@IPSEC_CONFDDIR@@/vpnserver.nft</filename>) and loaded
+        with <command>nft</command> immediately. When the server address
+        is not an IP address, masquerade is used. <option>--crl-uri</option>
+        adds <literal>crluri=</literal> and enables revocation checking in
+        profiles.
+        IP forwarding is enabled for the server in
+        <filename>@@SYSCONFDIR@@/sysctl.d/10-libreswan.conf</filename>
+        (<option>--sysctl-conf</option>) and, if the kernel does not already
+        forward, applied immediately. Forwarding is required for the VPN
+        to carry traffic.
+        Once the configuration and the NSS import are done,
+        <command>systemctl enable</command> and <command>start</command>
+        are run for <filename>ipsec.service</filename>; if it is already
+        running, <command>ipsec add vpn4</command> (and
+        <command>ipsec add vpn6</command> when an IPv6 connection was
+        written) is run instead, so existing clients are not disturbed. Use
+        <option>--no-service</option> to skip this (it is also skipped with
+        <option>--no-import</option>).
+      </para></listitem></varlistentry>
+      <varlistentry><term><option>user</option> <replaceable>name</replaceable>...</term><listitem><para>
+        Create a user certificate, a PKCS#12 file and an Apple
+        <filename>.mobileconfig</filename> profile. The PKCS#12 password is
+        random and printed once (<option>--p12-password</option> to set it).
+        PKCS#12 files use 3DES/SHA1 because Apple devices cannot reliably
+        import AES protected files; <option>--p12-encryption aes</option>
+        overrides this.
+      </para></listitem></varlistentry>
+      <varlistentry><term><option>import</option> <replaceable>file.mobileconfig</replaceable></term><listitem><para>
+        Import a profile on a client; this is what
+        <command>ipsec import file.mobileconfig</command> runs. See
+        &ipsec-import.8;.
+      </para></listitem></varlistentry>
+      <varlistentry><term><option>revoke</option> <replaceable>name</replaceable></term><listitem><para>
+        Revoke a certificate and regenerate the CRL.
+      </para></listitem></varlistentry>
+      <varlistentry><term><option>crl</option>, <option>list</option></term><listitem><para>
+        Regenerate the CRL; list issued certificates.
+      </para></listitem></varlistentry>
+    </variablelist>
+    <para>
+      Whenever a command needs the NSS database and none exists in
+      <filename>@@IPSEC_NSSDIR@@</filename>, it (no <filename>cert9.db</filename>) it is created with
+      <command>ipsec initnss</command> first.
+    </para>
+    <para>
+      Common options: <option>--ca-passphrase-file</option> encrypts or
+      unlocks the CA key, <option>--no-import</option> leaves NSS alone.
+    </para>
+  </refsect1>
+  <refsect1 id='see_also'>
+    <title>SEE ALSO</title>
+    <para>&ipsec.8;, &ipsec-import.8;</para>
+  </refsect1>
+</refentry>

@@ -23,6 +23,11 @@
       <arg choice='plain'><replaceable>/path/to/certificate.p12</replaceable></arg>
       <sbr/>
     </cmdsynopsis>
+    <cmdsynopsis>
+      <command>ipsec import</command>
+      <arg choice='opt'>--nssdir <replaceable>@@IPSEC_NSSDIR@@</replaceable></arg>
+      <arg choice='plain'><replaceable>/path/to/profile.mobileconfig</replaceable></arg>
+    </cmdsynopsis>
   </refsynopsisdiv>
 
 
@@ -32,6 +37,18 @@
       <command>ipsec import</command> imports PKCS#12 files into the
       IPsec NSS database located at the ipsec NSS data directory
       (default: <filename>@@IPSEC_NSSDIR@@</filename>)
+    </para>
+    <para>
+      When given an Apple <filename>.mobileconfig</filename> profile, such
+      as one created by &ipsec-x509.8;, it writes a client connection to
+      <filename>@@IPSEC_CONFDDIR@@/<replaceable>fqdn</replaceable>.conf</filename>
+      defining a connection named <replaceable>fqdn</replaceable>,
+      imports the PKCS#12 and its end entity certificate with the
+      certificate's SAN (DNS name) as nickname and imports the CA
+      certificate with the CA's common name as nickname.
+      <replaceable>fqdn</replaceable> is the server identity (RemoteIdentifier)
+      from the profile. Nothing is changed and the command aborts if the
+      configuration file or either NSS nickname already exists.
     </para>
   </refsect1>
 

@@ -35,6 +35,7 @@ SUBDIRS += ipsec
 SUBDIRS += letsencrypt
 SUBDIRS += readwriteconf
 SUBDIRS += setup
+SUBDIRS += x509
 
 SUBDIRS += newhostkey
 

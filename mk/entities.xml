@@ -102,6 +102,7 @@
 <!ENTITY ipsec-globalstatus.8 '<citerefentry><refentrytitle>ipsec-globalstatus</refentrytitle><manvolnum>8</manvolnum></citerefentry>'>
 <!ENTITY ipsec-import.8 '<citerefentry><refentrytitle>ipsec-import</refentrytitle><manvolnum>8</manvolnum></citerefentry>'>
 <!ENTITY ipsec-initnss.8 '<citerefentry><refentrytitle>ipsec-initnss</refentrytitle><manvolnum>8</manvolnum></citerefentry>'>
+<!ENTITY ipsec-x509.8 '<citerefentry><refentrytitle>ipsec-x509</refentrytitle><manvolnum>8</manvolnum></citerefentry>'>
 <!ENTITY ipsec-letsencrypt.8 '<citerefentry><refentrytitle>ipsec-letsencrypt</refentrytitle><manvolnum>8</manvolnum></citerefentry>'>
 <!ENTITY ipsec-listall.8 '<citerefentry><refentrytitle>ipsec-listall</refentrytitle><manvolnum>8</manvolnum></citerefentry>'>
 <!ENTITY ipsec-listcacerts.8 '<citerefentry><refentrytitle>ipsec-listcacerts</refentrytitle><manvolnum>8</manvolnum></citerefentry>'>

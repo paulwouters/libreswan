@@ -1,0 +1,1704 @@
+#!@@PYTHON_BINARY@@
+# -*- coding: utf-8 -*-
+#
+# ipsec x509 - create a CA, server and user certificates, Apple
+# mobileconfig profiles and a vpnserver.conf for an IKEv2 road warrior VPN
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 2 of the License, or (at your
+# option) any later version.  See <https://www.gnu.org/licenses/gpl2.txt>.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+# for more details.
+
+"""Create and manage X.509 certificates for an IKEv2 VPN."""
+
+import argparse
+import base64
+import datetime
+import importlib
+import ipaddress
+import json
+import os
+import plistlib
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import uuid
+
+
+def install_packages(dnf_names, apt_names, what):
+    """Install packages with the system package manager; True on success.
+
+    Used for dependencies this program cannot work without, so it is
+    done automatically; only root can do that.
+    """
+    if shutil.which("dnf") or shutil.which("yum"):
+        tool = "dnf" if shutil.which("dnf") else "yum"
+        steps = [[tool, "install", "-y"] + dnf_names]
+    elif shutil.which("apt-get"):
+        env_cmd = ["env", "DEBIAN_FRONTEND=noninteractive"]
+        steps = [env_cmd + ["apt-get", "update"],
+                 env_cmd + ["apt-get", "install", "-y"] + apt_names]
+    else:
+        print("ipsec x509: %s is required, but no supported package manager "
+              "(dnf, yum, apt-get) was found; install it manually" % what,
+              file=sys.stderr)
+        return False
+    if os.geteuid() != 0:
+        print("ipsec x509: %s is required; run as root to install it "
+              "automatically, or run: %s"
+              % (what, " ".join(steps[-1])), file=sys.stderr)
+        return False
+    print("ipsec x509: installing %s: %s" % (what, " ".join(steps[-1])))
+    for step in steps:
+        if subprocess.run(step, check=False,
+                          stdin=subprocess.DEVNULL).returncode:
+            print("ipsec x509: installing %s failed" % what, file=sys.stderr)
+            return False
+    return True
+
+
+def load_cryptography():
+    """Import the cryptography module, installing it when it is missing."""
+    try:
+        return importlib.import_module("cryptography")
+    except ImportError:
+        if not install_packages(["python3-cryptography"],
+                                ["python3-cryptography"],
+                                "the python3 'cryptography' module"):
+            sys.exit(1)
+        importlib.invalidate_caches()
+        try:
+            return importlib.import_module("cryptography")
+        except ImportError:
+            sys.exit("ipsec x509: the python3 'cryptography' module is still "
+                     "missing after installing it")
+
+
+load_cryptography()
+# pylint: disable=wrong-import-position
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+DEFAULT_DIR = "@@IPSEC_CONFDDIR@@/x509"
+DEFAULT_CONF = "@@IPSEC_CONFDDIR@@/vpnserver.conf"
+DEFAULT_CONFDDIR = "@@IPSEC_CONFDDIR@@"
+DEFAULT_SYSCTL = "@@SYSCONFDIR@@/sysctl.d/10-libreswan.conf"
+DEFAULT_NSSDIR = "@@IPSEC_NSSDIR@@"
+IPSEC = "@@SBINDIR@@/ipsec"
+
+# CA uses P-521, end entities use P-384.  Both are signed with SHA-512
+# by the CA key.
+CA_CURVE = ec.SECP521R1
+EE_CURVE = ec.SECP384R1
+SIG_HASH = hashes.SHA512
+# Apple's CertificateType for the end entity key; the default is RSA, so
+# it must be set explicitly for an ECDSA identity
+APPLE_CERT_TYPE = "ECDSA384"
+
+CONFIG_NAME = "x509.json"
+INDEX_NAME = "index.json"
+
+MOBILECONFIG = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>IKEv2</key>
+			<dict>
+				<key>AuthenticationMethod</key>
+				<string>Certificate</string>
+				<key>CertificateType</key>
+				<string>@CERT_TYPE@</string>
+				<key>ChildSecurityAssociationParameters</key>
+				<dict>
+					<key>DiffieHellmanGroup</key>
+					<integer>20</integer>
+					<key>EncryptionAlgorithm</key>
+					<string>AES-256-GCM</string>
+					<key>LifeTimeInMinutes</key>
+					<integer>1440</integer>
+				</dict>
+				<key>DeadPeerDetectionRate</key>
+				<string>Medium</string>
+				<key>DisableMOBIKE</key>
+				<integer>0</integer>
+				<key>DisableRedirect</key>
+				<true/>
+				<key>EnableCertificateRevocationCheck</key>
+				<integer>@REVOCATION_CHECK@</integer>
+				<key>EnablePFS</key>
+				<integer>1</integer>
+				<key>IKESecurityAssociationParameters</key>
+				<dict>
+					<key>DiffieHellmanGroup</key>
+					<integer>20</integer>
+					<key>EncryptionAlgorithm</key>
+					<string>AES-256-GCM</string>
+					<key>IntegrityAlgorithm</key>
+					<string>SHA2-512</string>
+@PQ_BLOCK@					<key>LifeTimeInMinutes</key>
+					<integer>1440</integer>
+				</dict>
+				<key>NATKeepAliveOffloadEnable</key>
+				<integer>1</integer>
+				<key>LocalIdentifier</key>
+				<string>@CLIENT_ID@</string>
+@ONDEMAND_BLOCK@				<key>PayloadCertificateUUID</key>
+				<string>@P12_UUID@</string>
+				<key>RemoteAddress</key>
+				<string>@SERVER_ADDRESS@</string>
+				<key>RemoteIdentifier</key>
+				<string>@SERVER_NAME@</string>
+				<key>ServerCertificateIssuerCommonName</key>
+				<string>@CA_CN@</string>
+				<key>UseConfigurationAttributeInternalIPSubnet</key>
+				<integer>0</integer>
+			</dict>
+			<key>IPv4</key>
+			<dict>
+				<key>OverridePrimary</key>
+				<integer>1</integer>
+			</dict>
+@IPV6_BLOCK@			<key>PayloadDescription</key>
+			<string>Configures VPN settings</string>
+			<key>PayloadDisplayName</key>
+			<string>VPN</string>
+			<key>PayloadIdentifier</key>
+			<string>com.apple.vpn.managed.@VPN_UUID@</string>
+			<key>PayloadType</key>
+			<string>com.apple.vpn.managed</string>
+			<key>PayloadUUID</key>
+			<string>@VPN_UUID@</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>Proxies</key>
+			<dict>
+				<key>HTTPEnable</key>
+				<integer>0</integer>
+				<key>HTTPSEnable</key>
+				<integer>0</integer>
+			</dict>
+			<key>UserDefinedName</key>
+			<string>@VPN_NAME@</string>
+			<key>VPNType</key>
+			<string>IKEv2</string>
+		</dict>
+		<dict>
+			<key>Password</key>
+			<string>@P12_PASSWORD@</string>
+			<key>PayloadCertificateFileName</key>
+			<string>@CLIENT_ID@.p12</string>
+			<key>PayloadContent</key>
+			<data>
+@P12_BASE64@
+			</data>
+			<key>PayloadDescription</key>
+			<string>Adds a PKCS#12-formatted certificate</string>
+			<key>PayloadDisplayName</key>
+			<string>@CLIENT_ID@</string>
+			<key>PayloadIdentifier</key>
+			<string>com.apple.security.pkcs12.@P12_UUID@</string>
+			<key>PayloadType</key>
+			<string>com.apple.security.pkcs12</string>
+			<key>PayloadUUID</key>
+			<string>@P12_UUID@</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+		<dict>
+			<key>PayloadCertificateFileName</key>
+			<string>@CA_NAME@.crt</string>
+			<key>PayloadContent</key>
+			<data>
+@CA_BASE64@
+			</data>
+			<key>PayloadDescription</key>
+			<string>Adds a CA root certificate</string>
+			<key>PayloadDisplayName</key>
+			<string>@CA_CN@</string>
+			<key>PayloadIdentifier</key>
+			<string>com.apple.security.root.@CA_UUID@</string>
+			<key>PayloadType</key>
+			<string>com.apple.security.root</string>
+			<key>PayloadUUID</key>
+			<string>@CA_UUID@</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDisplayName</key>
+	<string>@VPN_NAME@</string>
+	<key>PayloadIdentifier</key>
+	<string>@PROFILE_ID@</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>@PROFILE_UUID@</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>
+"""
+
+SERVER_CONF = """# Generated by "ipsec x509 server" - safe to edit.
+{conns}
+conn vpn-base
+	leftsubnet=0.0.0.0/0,::/0
+{ike}	rekey=no
+	authby=ecdsa
+	leftcert={nickname}
+	leftsendcert=always
+	leftid=@{server_name}
+	rightaddresspool={pools}
+	right=%any
+	rightid=%fromcert
+	rightca=%same
+	modecfgdns="{dns}"
+{domains}	modecfgpull=yes
+	salifetime=1h
+	ikelifetime=8h
+	ipsec-interface=yes
+	narrowing=yes
+	session-resumption=yes
+{crl}"""
+
+NAT_RULES = """# Generated by "ipsec x509 server" - source NAT the VPN address pools
+table inet vpnserver-nat
+delete table inet vpnserver-nat
+table inet vpnserver-nat {{
+	chain postrouting {{
+		type nat hook postrouting priority srcnat; policy accept;
+{rules}	}}
+}}
+"""
+
+
+def die(msg):
+    """Print an error and exit."""
+    sys.exit("ipsec x509: %s" % msg)
+
+
+def utcnow():
+    """Timezone-aware current time."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def write_file(path, data, mode=0o644):
+    """Write a file with the given mode, replacing any existing file."""
+    if isinstance(data, str):
+        data = data.encode()
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as fhn:
+        fhn.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def mkdirs(top):
+    """Create the state directory tree."""
+    os.makedirs(top, mode=0o700, exist_ok=True)
+    for sub in ("certs", "keys", "pkcs12", "mobileconfig"):
+        os.makedirs(os.path.join(top, sub), mode=0o700, exist_ok=True)
+
+
+class State:
+    """Everything under the x509 directory."""
+
+    def __init__(self, top, ca_name):
+        self.top = top
+        self.ca_name = ca_name
+        self.cfg = {}
+        self.index = {"next_serial": 2, "certs": {}, "crl_number": 0}
+
+    def path(self, *parts):
+        """Path inside the state directory."""
+        return os.path.join(self.top, *parts)
+
+    def load(self):
+        """Load config and index, if present."""
+        for fname, attr in ((CONFIG_NAME, "cfg"), (INDEX_NAME, "index")):
+            try:
+                with open(self.path(fname), "r") as fhn:
+                    setattr(self, attr, json.load(fhn))
+            except FileNotFoundError:
+                pass
+        # the stored name wins over the default
+        self.ca_name = self.cfg.get("ca_name", self.ca_name)
+
+    def save(self):
+        """Save config and index."""
+        write_file(self.path(CONFIG_NAME),
+                   json.dumps(self.cfg, indent=2) + "\n", 0o600)
+        write_file(self.path(INDEX_NAME),
+                   json.dumps(self.index, indent=2) + "\n", 0o600)
+
+    def next_serial(self):
+        """Allocate a serial number."""
+        serial = self.index["next_serial"]
+        self.index["next_serial"] = serial + 1
+        return serial
+
+
+def read_passphrase(args):
+    """Return the CA key passphrase bytes, or None."""
+    fname = getattr(args, "ca_passphrase_file", None)
+    if not fname:
+        return None
+    with open(fname, "rb") as fhn:
+        return fhn.read().rstrip(b"\r\n")
+
+
+def load_ca(state, args):
+    """Load the CA certificate and key."""
+    try:
+        with open(state.path(state.ca_name + ".crt"), "rb") as fhn:
+            cert = x509.load_pem_x509_certificate(fhn.read())
+        with open(state.path(state.ca_name + ".key"), "rb") as fhn:
+            key = serialization.load_pem_private_key(
+                fhn.read(), password=read_passphrase(args))
+    except FileNotFoundError:
+        die("no CA found in %s, run 'ipsec x509 init-ca' first" % state.top)
+    return cert, key
+
+
+def key_to_pem(key, passphrase=None):
+    """Serialize a private key as PKCS#8 PEM."""
+    if passphrase:
+        enc = serialization.BestAvailableEncryption(passphrase)
+    else:
+        enc = serialization.NoEncryption()
+    return key.private_bytes(serialization.Encoding.PEM,
+                             serialization.PrivateFormat.PKCS8, enc)
+
+
+def make_name(cn, org=None, ou=None, email=None):
+    """Build an x509 Name."""
+    attrs = []
+    if org:
+        attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, org))
+    if ou:
+        attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, ou))
+    attrs.append(x509.NameAttribute(NameOID.COMMON_NAME, cn))
+    if email:
+        attrs.append(x509.NameAttribute(NameOID.EMAIL_ADDRESS, email))
+    return x509.Name(attrs)
+
+
+def san_for(value):
+    """A SAN entry for a DNS name or an IP address."""
+    try:
+        return x509.IPAddress(ipaddress.ip_address(value))
+    except ValueError:
+        return x509.DNSName(value)
+
+
+def build_cert(subject, pubkey, issuer_cert, issuer_key, serial, days,
+               is_ca=False, eku=None, sans=None, crl_uri=None):
+    """Build and sign a certificate."""
+    # pylint: disable=too-many-arguments
+    now = utcnow()
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer_cert.subject if issuer_cert else subject)
+        .public_key(pubkey)
+        .serial_number(serial)
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=days))
+        .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None),
+                       critical=True)
+        .add_extension(x509.KeyUsage(
+            digital_signature=True, content_commitment=False,
+            key_encipherment=False, data_encipherment=False,
+            key_agreement=False, key_cert_sign=is_ca, crl_sign=is_ca,
+            encipher_only=False, decipher_only=False), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(pubkey),
+                       critical=False)
+    )
+    if issuer_cert is not None:
+        ski = issuer_cert.extensions.get_extension_for_class(
+            x509.SubjectKeyIdentifier).value
+        builder = builder.add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ski),
+            critical=False)
+    if eku:
+        builder = builder.add_extension(x509.ExtendedKeyUsage(eku),
+                                        critical=False)
+    if sans:
+        builder = builder.add_extension(x509.SubjectAlternativeName(sans),
+                                        critical=False)
+    if crl_uri:
+        builder = builder.add_extension(x509.CRLDistributionPoints([
+            x509.DistributionPoint(
+                full_name=[x509.UniformResourceIdentifier(crl_uri)],
+                relative_name=None, reasons=None, crl_issuer=None)]),
+            critical=False)
+    return builder.sign(issuer_key if issuer_key else None, SIG_HASH())
+
+
+def make_p12(name, key, cert, cacert, password):
+    """Package a PKCS#12 file.
+
+    Apple devices cannot reliably import AES/SHA-2 protected PKCS#12
+    files, so use the legacy PBE-SHA1-3DES encryption with a SHA1 MAC
+    unless --p12-encryption=aes was requested.
+    """
+    if getattr(make_p12, "mode", "3des") == "aes":
+        enc = (serialization.PrivateFormat.PKCS12.encryption_builder()
+               .kdf_rounds(50000)
+               .key_cert_algorithm(pkcs12.PBES.PBESv2SHA256AndAES256CBC)
+               .hmac_hash(hashes.SHA256())
+               .build(password.encode()))
+    else:
+        enc = (serialization.PrivateFormat.PKCS12.encryption_builder()
+               .kdf_rounds(2048)
+               .key_cert_algorithm(pkcs12.PBES.PBESv1SHA1And3KeyTripleDESCBC)
+               .hmac_hash(hashes.SHA1())
+               .build(password.encode()))
+    return pkcs12.serialize_key_and_certificates(
+        name.encode(), key, cert, [cacert], enc)
+
+
+def pem_body_b64(cert):
+    """Base64 DER of a certificate, wrapped for plist <data>."""
+    return wrap_b64(cert.public_bytes(serialization.Encoding.DER))
+
+
+def wrap_b64(data):
+    """Base64 in 64-column lines."""
+    text = base64.b64encode(data).decode()
+    return "\n".join(text[i:i + 64] for i in range(0, len(text), 64))
+
+
+def xml_escape(text):
+    """Minimal XML escaping."""
+    return (text.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+IPV6_BLOCK = """\t\t\t<key>IPv6</key>
+\t\t\t<dict>
+\t\t\t\t<key>OverridePrimary</key>
+\t\t\t\t<integer>1</integer>
+\t\t\t</dict>
+"""
+
+PQ_BLOCK = """\t\t\t\t\t<key>PostQuantumKeyExchangeMethods</key>
+\t\t\t\t\t<array>
+\t\t\t\t\t\t<integer>36</integer>
+\t\t\t\t\t</array>
+"""
+
+
+ONDEMAND_BLOCK = """\t\t\t\t<key>OnDemandEnabled</key>
+\t\t\t\t<integer>1</integer>
+\t\t\t\t<key>OnDemandRules</key>
+\t\t\t\t<array>
+\t\t\t\t\t<dict>
+\t\t\t\t\t\t<key>Action</key>
+\t\t\t\t\t\t<string>Connect</string>
+\t\t\t\t\t</dict>
+\t\t\t\t</array>
+"""
+
+
+def render_mobileconfig(state, cacert, client_id, p12_data, p12_password,
+                        vpn_name, crl_check, pq=True, ondemand=False):
+    """Fill in the mobileconfig template."""
+    cn = cacert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    subst = {
+        "CLIENT_ID": client_id,
+        "CERT_TYPE": APPLE_CERT_TYPE,
+        "P12_UUID": str(uuid.uuid4()).upper(),
+        "VPN_UUID": str(uuid.uuid4()).upper(),
+        "CA_UUID": str(uuid.uuid4()).upper(),
+        "PROFILE_UUID": str(uuid.uuid4()).upper(),
+        "SERVER_ADDRESS": state.cfg["server_address"],
+        "SERVER_NAME": state.cfg["server_name"],
+        "CA_CN": cn,
+        "CA_NAME": state.ca_name,
+        "VPN_NAME": vpn_name,
+        "P12_PASSWORD": p12_password,
+        "P12_BASE64": wrap_b64(p12_data),
+        "CA_BASE64": pem_body_b64(cacert),
+        "REVOCATION_CHECK": "1" if crl_check else "0",
+        "PQ_BLOCK": PQ_BLOCK if pq else "",
+        # route IPv6 through the VPN too whenever the server hands out a
+        # v6 address, otherwise the client's IPv6 bypasses the tunnel
+        "IPV6_BLOCK": IPV6_BLOCK if state.cfg.get("pool6") else "",
+        "ONDEMAND_BLOCK": ONDEMAND_BLOCK if ondemand else "",
+    }
+    subst["PROFILE_ID"] = "com.libreswan.x509.%s" % subst["PROFILE_UUID"]
+    out = MOBILECONFIG
+    for key, value in subst.items():
+        if key not in ("P12_BASE64", "CA_BASE64", "PQ_BLOCK", "IPV6_BLOCK",
+                   "ONDEMAND_BLOCK"):
+            value = xml_escape(value)
+        out = out.replace("@%s@" % key, value)
+    return out
+
+
+def write_crl(state, cacert, cakey, days=30):
+    """Write the CRL (PEM and DER) from the index."""
+    now = utcnow()
+    state.index["crl_number"] = state.index.get("crl_number", 0) + 1
+    builder = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(cacert.subject)
+        .last_update(now - datetime.timedelta(hours=1))
+        .next_update(now + datetime.timedelta(days=days))
+        .add_extension(x509.CRLNumber(state.index["crl_number"]),
+                       critical=False)
+    )
+    ski = cacert.extensions.get_extension_for_class(
+        x509.SubjectKeyIdentifier).value
+    builder = builder.add_extension(
+        x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ski),
+        critical=False)
+    for entry in state.index["certs"].values():
+        if entry["status"] == "revoked":
+            when = datetime.datetime.fromisoformat(entry["revoked"])
+            builder = builder.add_revoked_certificate(
+                x509.RevokedCertificateBuilder()
+                .serial_number(entry["serial"])
+                .revocation_date(when).build())
+    crl = builder.sign(cakey, SIG_HASH())
+    write_file(state.path(state.ca_name + ".crl.pem"),
+               crl.public_bytes(serialization.Encoding.PEM))
+    write_file(state.path(state.ca_name + ".crl"),
+               crl.public_bytes(serialization.Encoding.DER))
+    return crl
+
+
+def run_ipsec(cmd, dry=False):
+    """Run an 'ipsec' subcommand, returning True on success."""
+    full = [IPSEC] + cmd
+    if dry:
+        print("would run: %s" % " ".join(full))
+        return True
+    try:
+        res = subprocess.run(full, check=False, stdin=subprocess.DEVNULL)
+    except OSError as err:
+        print("ipsec x509: cannot run %s: %s" % (IPSEC, err), file=sys.stderr)
+        return False
+    return res.returncode == 0
+
+
+def nss_dir():
+    """The NSS database directory used by the ipsec wrapper."""
+    return os.environ.get("IPSEC_NSSDIR", DEFAULT_NSSDIR)
+
+
+def ensure_nssdb(nssdir):
+    """Initialize the NSS database with 'ipsec initnss' if there is none.
+
+    Returns True when a usable database exists afterwards.
+    """
+    if os.path.exists(os.path.join(nssdir, "cert9.db")):
+        return True
+    print("ipsec x509: no NSS database in %s, initializing it with "
+          "'ipsec initnss'" % nssdir)
+    try:
+        os.makedirs(nssdir, mode=0o755, exist_ok=True)
+    except OSError as err:
+        print("ipsec x509: cannot create %s: %s" % (nssdir, err),
+              file=sys.stderr)
+        return False
+    env = dict(os.environ, IPSEC_NSSDIR=nssdir)
+    try:
+        failed = subprocess.run([IPSEC, "initnss", "--nssdir", nssdir],
+                                env=env, check=False,
+                                stdin=subprocess.DEVNULL).returncode
+    except OSError as err:
+        print("ipsec x509: cannot run %s: %s" % (IPSEC, err),
+              file=sys.stderr)
+        return False
+    if failed:
+        print("ipsec x509: 'ipsec initnss' failed; run it as root and "
+              "retry", file=sys.stderr)
+        return False
+    return True
+
+
+def import_into_nss(args, nickname, p12path=None, password=None, cacert=None):
+    """Import the CA or a PKCS#12 into the NSS database."""
+    if args.no_import:
+        return
+    if not ensure_nssdb(nss_dir()):
+        print("ipsec x509: WARNING: skipped the NSS import of '%s'; import "
+              "it manually (see ipsec-x509(8))" % nickname, file=sys.stderr)
+        return
+    if cacert:
+        ok = run_ipsec(["certutil", "-A", "-n", nickname, "-t", "CT,,",
+                        "-i", cacert])
+        what = "CA certificate"
+    else:
+        ok = run_ipsec(["pk12util", "-i", p12path, "-W", password, "-K", ""])
+        what = "server certificate"
+    if not ok:
+        print("ipsec x509: WARNING: could not import the %s into NSS; "
+              "import it manually (see ipsec-x509(8))" % what,
+              file=sys.stderr)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_init_ca(args):
+    """Create the CA."""
+    state = State(args.dir, args.ca_name)
+    mkdirs(args.dir)
+    state.load()
+    crt = state.path(args.ca_name + ".crt")
+    if os.path.exists(crt) and not args.force:
+        die("CA %s already exists in %s (use --force to replace it)"
+            % (args.ca_name, args.dir))
+    cn = args.cn or "%s CA" % (args.org or args.ca_name)
+    key = ec.generate_private_key(CA_CURVE())
+    subject = make_name(cn, args.org)
+    cert = build_cert(subject, key.public_key(), None, key, 1,
+                      args.days, is_ca=True)
+    passphrase = read_passphrase(args)
+    write_file(state.path(args.ca_name + ".key"),
+               key_to_pem(key, passphrase), 0o600)
+    write_file(crt, cert.public_bytes(serialization.Encoding.PEM))
+    state.cfg.update({"ca_name": args.ca_name, "ca_cn": cn,
+                      "org": args.org or ""})
+    state.index = {"next_serial": 2, "certs": {}, "crl_number": 0}
+    state.save()
+    write_crl(state, cert, key)
+    state.save()
+    import_into_nss(args, args.ca_name, cacert=crt)
+    print("created CA '%s' (%s) in %s" % (cn, args.ca_name, args.dir))
+
+
+def default_domain(server_name):
+    """The parent domain of a server name."""
+    parts = server_name.split(".", 1)
+    return parts[1] if len(parts) == 2 else ""
+
+
+RFC1918 = [ipaddress.ip_network(n) for n in
+           ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+
+
+def local_address():
+    """The local IPv4 address used for the default route, or None.
+
+    Connecting a UDP socket sends no packets, it only selects a source.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))
+        return ipaddress.ip_address(sock.getsockname()[0])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def is_rfc1918(addr):
+    """True if addr is in RFC1918 space."""
+    return any(addr in net for net in RFC1918)
+
+
+def warn_if_natted(address):
+    """Tell the user to forward IKE ports when the server is behind NAT."""
+    local = local_address()
+    if local is None or not is_rfc1918(local):
+        return
+    try:
+        public = ipaddress.ip_address(address)
+        known = not is_rfc1918(public)
+    except ValueError:
+        known = True  # a name: assume it points at the public side
+    print()
+    print("NOTE: this server has the private (RFC1918) address %s%s."
+          % (local, " and clients will connect to %s" % address
+             if known else ""))
+    print("      It appears to be behind NAT.  On the router/firewall you "
+          "must forward")
+    print("      UDP port 500 and UDP port 4500 to %s." % local)
+    print()
+
+
+def is_local(addr):
+    """True if addr is configured on this host."""
+    fam = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    sock = socket.socket(fam, socket.SOCK_DGRAM)
+    try:
+        sock.bind((str(addr), 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def local_address6():
+    """The global IPv6 address used for the default route, or None."""
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("2606:4700:4700::1111", 9))
+        addr = ipaddress.ip_address(sock.getsockname()[0])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    return addr if addr.is_global else None
+
+
+def local_only(addr):
+    """addr if it is configured on this host, else None."""
+    return addr if addr is not None and is_local(addr) else None
+
+
+def as_ip(value, version):
+    """Parse value as an IP of the given version, or return None."""
+    try:
+        addr = ipaddress.ip_address(value)
+    except (ValueError, TypeError):
+        return None
+    return addr if addr.version == version else None
+
+
+def random_ula_pool():
+    """A random ULA /112 for the IPv6 address pool."""
+    prefix = (0xfd << 120) | (secrets.randbits(40) << 80) \
+        | (secrets.randbits(16) << 64)
+    return str(ipaddress.ip_network((prefix, 112)))
+
+
+def v6_default_iface():
+    """Name of the interface holding the IPv6 default route, or None."""
+    try:
+        with open("/proc/net/ipv6_route") as fhn:
+            for line in fhn:
+                fields = line.split()
+                # a real default route has a gateway (RTF_GATEWAY, 0x2),
+                # unlike the "unreachable" default entry on lo
+                if len(fields) >= 10 and fields[0] == "0" * 32 \
+                        and fields[1] == "00" and fields[9] != "lo" \
+                        and int(fields[8], 16) & 0x2:
+                    return fields[9]
+    except OSError:
+        pass
+    return None
+
+
+def forwarding_enabled(want_v6):
+    """True if the kernel already forwards IPv4 (and IPv6 when wanted)."""
+    paths = ["/proc/sys/net/ipv4/ip_forward"]
+    if want_v6:
+        paths.append("/proc/sys/net/ipv6/conf/all/forwarding")
+    try:
+        for path in paths:
+            with open(path) as fhn:
+                if fhn.read().strip() != "1":
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def write_sysctl(args, want_v6):
+    """Write (and optionally apply) the forwarding sysctl drop-in."""
+    if not args.sysctl_conf:
+        return
+    lines = ["# Generated by \"ipsec x509 server\" - the VPN server forwards "
+             "traffic for its clients",
+             "net.ipv4.ip_forward = 1"]
+    if want_v6:
+        lines.append("net.ipv6.conf.all.forwarding = 1")
+        # enabling IPv6 forwarding makes the kernel ignore router
+        # advertisements (and so the default route learned from them)
+        # unless accept_ra is 2
+        iface = v6_default_iface()
+        if iface:
+            try:
+                with open("/proc/sys/net/ipv6/conf/%s/accept_ra" % iface) as f:
+                    if f.read().strip() == "1":
+                        lines.append("net.ipv6.conf.%s.accept_ra = 2" % iface)
+            except OSError:
+                pass
+    os.makedirs(os.path.dirname(args.sysctl_conf), exist_ok=True)
+    write_file(args.sysctl_conf, "\n".join(lines) + "\n", 0o644)
+    print("wrote forwarding settings to %s" % args.sysctl_conf)
+    if forwarding_enabled(want_v6):
+        print("IP forwarding is already enabled")
+        return
+    if subprocess.run(["sysctl", "-p", args.sysctl_conf],
+                      check=False).returncode == 0 \
+            and forwarding_enabled(want_v6):
+        print("Required IP forwarding for VPN Service has been enabled")
+        return
+    print()
+    print("*** REQUIRED: IP forwarding could NOT be enabled. Clients will "
+          "connect but no traffic will flow. ***")
+    print("***           run as root: sysctl -p %s" % args.sysctl_conf)
+    print()
+
+
+def write_nat(args, addr4, addr6):
+    """Write and load the nftables NAT rules for the pools."""
+    rules = ""
+    if args.pool:
+        # snat only to an address this host really has; an address that
+        # clients connect to but that lives on a NAT router in front of
+        # the server (port forward) must not be used as the source
+        ip4 = as_ip(args.nat_address, 4) or local_only(as_ip(addr4, 4))
+        act = "snat ip to %s" % ip4 if ip4 else "masquerade"
+        rules += '\t\tip saddr %s oifname != "ipsec*" %s\n' % (
+            args.pool, act)
+    # only ULA pools need NAT66, a global pool is expected to be routed
+    if args.pool6 and ipaddress.ip_network(args.pool6.split("-")[0]
+                                           if "-" not in args.pool6
+                                           else args.pool6.split("-")[0] + "/128",
+                                           strict=False).is_private:
+        ip6 = local_only(as_ip(addr6, 6))
+        act = "snat ip6 to %s" % ip6 if ip6 else "masquerade"
+        rules += '\t\tip6 saddr %s oifname != "ipsec*" %s\n' % (
+            args.pool6, act)
+    if not rules or not args.nat_conf:
+        return
+    write_file(args.nat_conf, NAT_RULES.format(rules=rules), 0o644)
+    print("wrote NAT rules to %s" % args.nat_conf)
+    if not shutil.which("nft"):
+        install_packages(["nftables"], ["nftables"], "nft (nftables)")
+    try:
+        failed = subprocess.run(["nft", "-f", args.nat_conf],
+                                check=False).returncode
+    except OSError as err:
+        print("ipsec x509: cannot run nft: %s" % err, file=sys.stderr)
+        failed = 1
+    if failed:
+        print()
+        print("*** WARNING: the NAT rules could NOT be loaded. Clients will "
+              "connect but their traffic will not be translated. ***")
+        print("***          run as root: nft -f %s" % args.nat_conf)
+        print()
+    else:
+        print("NAT rules loaded")
+
+
+def start_service(args, conns):
+    """Enable ipsec.service; start it, or add the connections if running."""
+    if args.no_service or args.no_import:
+        return
+    unit = "ipsec.service"
+    if not shutil.which("systemctl"):
+        print("ipsec x509: systemctl not found; enable and start the ipsec "
+              "service yourself", file=sys.stderr)
+        return
+
+    def systemctl(*cmd):
+        return subprocess.run(["systemctl"] + list(cmd), check=False,
+                              stdin=subprocess.DEVNULL).returncode
+
+    if systemctl("enable", unit):
+        print("ipsec x509: WARNING: could not enable %s; run as root: "
+              "systemctl enable --now %s" % (unit, unit), file=sys.stderr)
+        return
+    if systemctl("is-active", "--quiet", unit) == 0:
+        # already running: start would not load the new connections
+        bad = [conn for conn in conns
+               if subprocess.run([IPSEC, "add", conn], check=False,
+                                 stdin=subprocess.DEVNULL).returncode]
+        if bad:
+            print("ipsec x509: WARNING: 'ipsec add' failed for %s; if the "
+                  "connection is already loaded use 'ipsec replace <name>'"
+                  % ", ".join(bad), file=sys.stderr)
+        else:
+            print("%s enabled; it was already running, added %s"
+                  % (unit, ", ".join(conns)))
+        return
+    if systemctl("start", unit):
+        print("ipsec x509: WARNING: could not start %s; check "
+              "'systemctl status %s'" % (unit, unit), file=sys.stderr)
+        return
+    print("%s enabled and started" % unit)
+
+
+def cmd_server(args):
+    """Create the server certificate and vpnserver.conf."""
+    state = State(args.dir, args.ca_name)
+    state.load()
+    cacert, cakey = load_ca(state, args)
+    name = args.server_name or default_server_name()
+    nickname = args.nickname or name
+    if nickname in state.index["certs"] and not args.force:
+        die("certificate %s already exists (use --force)" % nickname)
+    if os.path.exists(args.conf) and not args.force:
+        die("%s already exists (use --force to overwrite)" % args.conf)
+    address = args.address or name
+    ip4 = as_ip(address, 4)
+    ip6 = as_ip(args.address6, 6) if args.address6 else local_address6()
+    if args.address6 and not ip6:
+        die("--address6 must be an IPv6 address")
+    key = ec.generate_private_key(EE_CURVE())
+    sans = [san_for(name)]
+    if address != name:
+        sans.append(san_for(address))
+    if ip6:
+        sans.append(san_for(str(ip6)))
+    crl_uri = args.crl_uri
+    serial = state.next_serial()
+    cert = build_cert(
+        make_name(name, args.org or state.cfg.get("org")), key.public_key(),
+        cacert, cakey, serial, args.days,
+        eku=[ExtendedKeyUsageOID.SERVER_AUTH], sans=sans, crl_uri=crl_uri)
+    password = secrets.token_urlsafe(12)
+    p12 = make_p12(nickname, key, cert, cacert, password)
+    write_file(state.path("certs", nickname + ".crt"),
+               cert.public_bytes(serialization.Encoding.PEM))
+    write_file(state.path("keys", nickname + ".key"), key_to_pem(key), 0o600)
+    p12path = state.path("pkcs12", nickname + ".p12")
+    write_file(p12path, p12, 0o600)
+    state.index["certs"][nickname] = {
+        "serial": serial, "subject": cert.subject.rfc4514_string(),
+        "not_after": cert.not_valid_after_utc.isoformat(),
+        "type": "server", "status": "valid"}
+    state.cfg.update({
+        "server_name": name,
+        "server_address": name if ip6 and ip4 else address,
+        "domain": args.domain if args.domain is not None
+        else default_domain(name),
+        "vpn_name": args.vpn_name or "%s VPN" % name,
+        "crl_uri": crl_uri or "", "pool": args.pool, "pool6": args.pool6,
+        "dns": args.dns})
+    state.save()
+    # clients get both a v4 and a v6 address whichever family they use
+    pools = ",".join(p for p in (args.pool, args.pool6) if p)
+    # left= is the address pluto binds: the public address when it is
+    # configured here, otherwise (NAT, or a name) the default route
+    conns = "conn vpn4\n\tleft=%s\n\tauto=add\n\talso=vpn-base\n" % (
+        ip4 if ip4 and is_local(ip4) else "%defaultroute")
+    if ip6:
+        conns += "conn vpn6\n\tleft=%s\n\tauto=add\n\talso=vpn-base\n" % ip6
+    domains = args.domains if args.domains is not None else state.cfg["domain"]
+    conf = SERVER_CONF.format(
+        server_name=name, nickname=nickname, pools=pools, dns=args.dns,
+        conns=conns,
+        ike=("\tike=%s\n" % args.ike) if args.ike else "",
+        domains=('\tmodecfgdomains="%s"\n' % domains) if domains else "",
+        crl=("\tcrluri=%s\n\tcrlcheckinterval=3600\n" % crl_uri)
+        if crl_uri else "")
+    os.makedirs(os.path.dirname(args.conf) or ".", exist_ok=True)
+    write_file(args.conf, conf, 0o644)
+    import_into_nss(args, nickname, p12path=p12path, password=password)
+    write_nat(args, address, str(ip6) if ip6 else None)
+    write_sysctl(args, bool(args.pool6))
+    if args.pool6 and not ip6:
+        print("\nNOTE: no global IPv6 address was found on this server. "
+              "Clients get an IPv6 address\n      and their IPv6 traffic is "
+              "sent through the VPN, but it cannot reach the IPv6\n      "
+              "internet from here; use --pool6 '' for an IPv4-only VPN.\n")
+    warn_if_natted(address)
+    print("created server certificate '%s' and %s" % (nickname, args.conf))
+    print("address pools %s, dns %s" % (pools, args.dns))
+    print("add 'include %s' to ipsec.conf if not already covered by "
+          "ipsec.d/*.conf" % args.conf)
+    start_service(args, ["vpn4"] + (["vpn6"] if ip6 else []))
+
+
+def valid_username(name):
+    """User names: only letters, digits, '-' and '_'."""
+    return re.fullmatch(r"[A-Za-z0-9_-]+", name) is not None
+
+
+def check_usernames(value):
+    """Validate a comma separated list of user names."""
+    for name in value.split(","):
+        name = name.strip()
+        if name and not valid_username(name):
+            return ("'%s' is not valid: use only letters, digits, - and _"
+                    % name)
+    return None
+
+
+def cmd_user(args):
+    """Create a user certificate, PKCS#12 and mobileconfig."""
+    state = State(args.dir, args.ca_name)
+    state.load()
+    if "server_name" not in state.cfg:
+        die("no server configured, run 'ipsec x509 server' first")
+    cacert, cakey = load_ca(state, args)
+    # check every name first so nothing is created for a bad list
+    for user in args.users:
+        if not valid_username(user):
+            die("invalid user name '%s': use only letters, digits, - and _"
+                % user)
+    for user in args.users:
+        if user in state.index["certs"] and \
+                state.index["certs"][user]["status"] == "valid" \
+                and not args.force:
+            die("user %s already exists (use --force or revoke first)" % user)
+        domain = state.cfg.get("domain", "")
+        client_id = "%s.%s" % (user, domain) if domain else user
+        key = ec.generate_private_key(EE_CURVE())
+        sans = [x509.DNSName(client_id)]
+        if args.email:
+            sans.append(x509.RFC822Name(args.email))
+        serial = state.next_serial()
+        cert = build_cert(
+            make_name(client_id, args.org or state.cfg.get("org"), "Clients",
+                      args.email),
+            key.public_key(), cacert, cakey, serial, args.days,
+            eku=[ExtendedKeyUsageOID.CLIENT_AUTH], sans=sans,
+            crl_uri=state.cfg.get("crl_uri") or None)
+        password = args.p12_password or secrets.token_urlsafe(12)
+        make_p12.mode = args.p12_encryption
+        p12 = make_p12(client_id, key, cert, cacert, password)
+        write_file(state.path("certs", user + ".crt"),
+                   cert.public_bytes(serialization.Encoding.PEM))
+        write_file(state.path("keys", user + ".key"), key_to_pem(key), 0o600)
+        write_file(state.path("pkcs12", user + ".p12"), p12, 0o600)
+        profile = render_mobileconfig(
+            state, cacert, client_id, p12, password,
+            state.cfg.get("vpn_name", "VPN"),
+            bool(state.cfg.get("crl_uri")), pq=not args.no_pq, ondemand=args.ondemand)
+        write_file(state.path("mobileconfig", user + ".mobileconfig"),
+                   profile, 0o600)
+        state.index["certs"][user] = {
+            "serial": serial, "subject": cert.subject.rfc4514_string(),
+            "not_after": cert.not_valid_after_utc.isoformat(),
+            "type": "user", "status": "valid"}
+        state.save()
+        print("user %s: id %s" % (user, client_id))
+        print("  p12:          %s" % state.path("pkcs12", user + ".p12"))
+        print("  p12 password: %s" % password)
+        print("  mobileconfig: %s"
+              % state.path("mobileconfig", user + ".mobileconfig"))
+
+
+def cmd_revoke(args):
+    """Revoke a certificate and regenerate the CRL."""
+    state = State(args.dir, args.ca_name)
+    state.load()
+    cacert, cakey = load_ca(state, args)
+    entry = state.index["certs"].get(args.name)
+    if entry is None:
+        die("no such certificate '%s'" % args.name)
+    if entry["status"] == "revoked":
+        die("'%s' is already revoked" % args.name)
+    entry["status"] = "revoked"
+    entry["revoked"] = utcnow().isoformat()
+    write_crl(state, cacert, cakey)
+    state.save()
+    print("revoked '%s' (serial %d), CRL written to %s"
+          % (args.name, entry["serial"], state.path(state.ca_name + ".crl")))
+    if not args.no_import and ensure_nssdb(nss_dir()):
+        run_ipsec(["crlutil", "-I", "-i",
+                   state.path(state.ca_name + ".crl")])
+
+
+def cmd_crl(args):
+    """Regenerate the CRL."""
+    state = State(args.dir, args.ca_name)
+    state.load()
+    cacert, cakey = load_ca(state, args)
+    write_crl(state, cacert, cakey)
+    state.save()
+    print("CRL written to %s" % state.path(state.ca_name + ".crl"))
+
+
+def cmd_list(args):
+    """List issued certificates."""
+    state = State(args.dir, args.ca_name)
+    state.load()
+    for name, ent in sorted(state.index["certs"].items(),
+                            key=lambda i: i[1]["serial"]):
+        print("%-8s %-7s %-8s %-30s %s" % (
+            ent["serial"], ent["status"], ent["type"], name,
+            ent["not_after"][:10]))
+
+
+CLIENT_CONF = """# Generated by "ipsec import" from a mobileconfig - safe to edit.
+conn {conn}
+	ikev2=insist
+	authby={authby}
+	ipsec-interface=yes
+	left=%defaultroute
+	leftcert={nick}
+	leftid={leftid}
+	leftmodecfgclient=yes
+	modecfgpull=yes
+	right={right}
+	rightid=@{fqdn}
+	rightca=%same
+	rightsubnet=0.0.0.0/0,::/0
+{extra}	auto=add
+"""
+
+IKE_ENC = {"AES-256-GCM": "aes_gcm256", "AES-128-GCM": "aes_gcm128",
+           "AES-256": "aes256", "AES-128": "aes128"}
+IKE_INTEG = {"SHA2-256": "sha2_256", "SHA2-384": "sha2_384",
+             "SHA2-512": "sha2_512"}
+IKE_DH = {14: "dh14", 19: "dh19", 20: "dh20", 21: "dh21", 31: "dh31"}
+IKE_KEM = {35: "ml_kem_512", 36: "ml_kem_768", 37: "ml_kem_1024"}
+
+
+def nss_has(nick, nssdir):
+    """True if a certificate with this nickname is in the NSS database."""
+    env = dict(os.environ, IPSEC_NSSDIR=nssdir)
+    res = subprocess.run([IPSEC, "certutil", "-L", "-n", nick], env=env,
+                         check=False, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    return res.returncode == 0
+
+
+def ike_proposal(ike):
+    """An ike= string from the profile's IKESecurityAssociationParameters."""
+    enc = IKE_ENC.get(ike.get("EncryptionAlgorithm"))
+    integ = IKE_INTEG.get(ike.get("IntegrityAlgorithm"))
+    dhg = IKE_DH.get(ike.get("DiffieHellmanGroup"))
+    if not (enc and dhg):
+        return None
+    base = "%s-%s-%s" % (enc, integ, dhg) if integ else \
+        "%s-%s" % (enc, dhg)
+    kems = [IKE_KEM[k] for k in ike.get("PostQuantumKeyExchangeMethods", [])
+            if k in IKE_KEM]
+    if kems:
+        return "%s;addke1=%s,%s" % (base, "+".join(kems), base)
+    return base
+
+
+def cert_cn(cert):
+    """The common name of a certificate, or None."""
+    attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    return attrs[0].value if attrs else None
+
+
+def cert_friendly_name(cert):
+    """The first DNS SAN of a certificate, else its common name."""
+    try:
+        san = cert.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName).value
+        names = san.get_values_for_type(x509.DNSName)
+        if names:
+            return names[0]
+    except x509.ExtensionNotFound:
+        pass
+    return cert_cn(cert)
+
+
+def run_ipsec_visible(cmd):
+    """Run an 'ipsec' subcommand showing its output; return its exit code."""
+    try:
+        return subprocess.run([IPSEC] + cmd, check=False,
+                              stdin=subprocess.DEVNULL).returncode
+    except OSError as err:
+        print("ipsec x509: cannot run %s: %s" % (IPSEC, err),
+              file=sys.stderr)
+        return 1
+
+
+def start_service_quietly():
+    """Enable and start ipsec.service if it is not running, silently.
+
+    Returns "started" when this call started the service, "running" when
+    it already was, else "stopped".
+    """
+    if not shutil.which("systemctl"):
+        return "stopped"
+    unit = "ipsec.service"
+
+    def systemctl(*cmd):
+        return subprocess.run(["systemctl"] + list(cmd), check=False,
+                              stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode
+
+    if systemctl("is-active", "--quiet", unit) == 0:
+        return "running"
+    if systemctl("enable", unit) or systemctl("start", unit):
+        print("ipsec x509: WARNING: could not enable and start %s" % unit,
+              file=sys.stderr)
+        return "stopped"
+    return "started"
+
+
+def cmd_import(args):
+    """Import a .mobileconfig: client conn, PKCS#12, EE cert and CA cert."""
+    # pylint: disable=too-many-locals
+    try:
+        with open(args.file, "rb") as fhn:
+            plist = plistlib.load(fhn)
+    except (OSError, plistlib.InvalidFileException, ValueError) as err:
+        die("cannot read %s: %s" % (args.file, err))
+    vpn = p12 = ca_payload = None
+    for item in plist.get("PayloadContent", []):
+        ptype = item.get("PayloadType")
+        if ptype == "com.apple.vpn.managed" and "IKEv2" in item:
+            vpn = item["IKEv2"]
+        elif ptype == "com.apple.security.pkcs12":
+            p12 = item
+        elif ptype == "com.apple.security.root":
+            ca_payload = item
+    if not (vpn and p12 and ca_payload):
+        die("%s needs an IKEv2 VPN, a PKCS#12 and a CA certificate "
+            "payload" % args.file)
+    fqdn = vpn.get("RemoteIdentifier") or vpn.get("RemoteAddress")
+    if not fqdn or not re.fullmatch(r"[A-Za-z0-9.-]+", fqdn):
+        die("no usable RemoteIdentifier in %s" % args.file)
+    remote = vpn.get("RemoteAddress") or fqdn
+    conn = fqdn
+    conf = os.path.join(args.conf_dir, conn + ".conf")
+
+    password = p12.get("Password", "")
+    try:
+        bundle = pkcs12.load_pkcs12(p12["PayloadContent"], password.encode())
+    except ValueError as err:
+        die("cannot open the PKCS#12 in %s: %s" % (args.file, err))
+    if bundle.key is None or bundle.cert is None:
+        die("the PKCS#12 in %s has no key and certificate" % args.file)
+    cacert = x509.load_der_x509_certificate(ca_payload["PayloadContent"])
+    # the certificate is named after its SAN, the CA after its CN
+    ee_nick = cert_friendly_name(bundle.cert.certificate) \
+        or vpn.get("LocalIdentifier")
+    ca_nick = cert_cn(cacert)
+    if not ee_nick or not ca_nick:
+        die("cannot derive certificate names from %s" % args.file)
+
+    if not ensure_nssdb(args.nssdir):
+        die("NSS database %s is not usable" % args.nssdir)
+    clashes = []
+    if os.path.exists(conf):
+        clashes.append("configuration file %s" % conf)
+    for nick in (ee_nick, ca_nick):
+        if nss_has(nick, args.nssdir):
+            clashes.append("NSS certificate '%s'" % nick)
+    if clashes:
+        die("aborting, already exists: %s" % ", ".join(clashes))
+
+    # re-package so the friendly name is the nickname we want; the CA is
+    # imported separately under its own nickname
+    tmp_pw = secrets.token_urlsafe(16)
+    new_p12 = pkcs12.serialize_key_and_certificates(
+        ee_nick.encode(), bundle.key, bundle.cert.certificate, None,
+        serialization.BestAvailableEncryption(tmp_pw.encode()))
+    authby = "ecdsa" if isinstance(bundle.key, ec.EllipticCurvePrivateKey) \
+        else "rsasig"
+    local_id = vpn.get("LocalIdentifier")
+    extra = ""
+    prop = ike_proposal(vpn.get("IKESecurityAssociationParameters", {}))
+    if prop:
+        extra += "\tike=%s\n" % prop
+    if vpn.get("DisableMOBIKE") == 1:
+        extra += "\tmobike=no\n"
+    text = CLIENT_CONF.format(
+        conn=conn, authby=authby, nick=ee_nick, right=remote, fqdn=fqdn,
+        leftid=("@%s" % local_id) if local_id else "%fromcert", extra=extra)
+
+    env = dict(os.environ, IPSEC_NSSDIR=args.nssdir)
+    with tempfile.TemporaryDirectory() as tmp:
+        capem = os.path.join(tmp, "ca.pem")
+        p12file = os.path.join(tmp, "ee.p12")
+        write_file(capem, cacert.public_bytes(serialization.Encoding.PEM))
+        write_file(p12file, new_p12, 0o600)
+        steps = (
+            ([IPSEC, "certutil", "-A", "-n", ca_nick, "-t", "CT,,",
+              "-i", capem], "CA certificate"),
+            ([IPSEC, "pk12util", "-i", p12file, "-W", tmp_pw, "-K", ""],
+             "PKCS#12"))
+        for cmd, what in steps:
+            if subprocess.run(cmd, env=env, check=False,
+                              stdin=subprocess.DEVNULL).returncode:
+                die("importing the %s into NSS failed" % what)
+    write_file(conf, text, 0o644)
+    print("imported CA certificate as '%s'" % ca_nick)
+    print("imported PKCS#12 and end entity certificate as '%s'" % ee_nick)
+    print("wrote %s" % conf)
+    print()
+    state = "stopped" if args.no_service else start_service_quietly()
+    if state == "started":
+        # pluto loads the connection itself (auto=add) when it starts
+        print("Start the VPN with:\n    ipsec up %s" % conn)
+    elif state == "running" or os.path.exists("@@RUNDIR@@/pluto.ctl"):
+        # already running: load the new connection now, showing its output
+        if run_ipsec_visible(["add", conn]):
+            print("ipsec x509: WARNING: 'ipsec add %s' failed" % conn,
+                  file=sys.stderr)
+        print("Start the VPN with:\n    ipsec up %s" % conn)
+    else:
+        print("Start the VPN subsystem with:\n    ipsec start")
+        print("Then start the VPN with:\n    ipsec up %s" % conn)
+    print()
+    print("If you want the tunnel to always be up, edit %s and change "
+          "auto=add to auto=start" % conf)
+
+
+def ask(question, default="", validate=None):
+    """Prompt for a value; return/enter takes the default, '-' clears it."""
+    while True:
+        shown = default if default else "none"
+        try:
+            reply = input("%s [%s]: " % (question, shown)).strip()
+        except EOFError:
+            print()
+            die("input ended, setup aborted")
+        if reply == "-":
+            reply = ""
+        elif reply == "":
+            reply = default
+        if validate and reply:
+            err = validate(reply)
+            if err:
+                print("  %s" % err)
+                continue
+        return reply
+
+
+def default_server_name():
+    """This host's FQDN, else its host name, else 'vpnserver'."""
+    fqdn = socket.getfqdn()
+    if "." in fqdn and not fqdn.startswith("localhost"):
+        return fqdn
+    host = socket.gethostname().strip()
+    if host and not host.startswith("localhost"):
+        return host
+    return "vpnserver"
+
+
+def check_hostname(value):
+    """Validate a server name: an FQDN or a single label host name."""
+    if re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+                    r"(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*", value):
+        return None
+    return "enter a host name or fully qualified domain name"
+
+
+def ask_required(question, validate=None):
+    """Prompt until a non-empty valid answer is given; there is no default."""
+    while True:
+        try:
+            reply = input("%s: " % question).strip()
+        except EOFError:
+            print()
+            die("input ended, setup aborted")
+        if not reply:
+            print("  an answer is required")
+            continue
+        err = validate(reply) if validate else None
+        if err:
+            print("  %s" % err)
+            continue
+        return reply
+
+
+def ask_yes_no(question, default=False):
+    """Prompt for yes/no."""
+    reply = ask(question + " (y/n)", "y" if default else "n").lower()
+    return reply.startswith("y")
+
+
+def check_ips(value):
+    """Validate a comma separated list of IP addresses."""
+    for item in value.split(","):
+        try:
+            ipaddress.ip_address(item.strip())
+        except ValueError:
+            return "'%s' is not an IP address" % item.strip()
+    return None
+
+
+def check_pool(value):
+    """Validate an address pool: CIDR or first-last range."""
+    try:
+        if "-" in value:
+            first, last = (ipaddress.ip_address(v.strip())
+                           for v in value.split("-"))
+            if first.version != last.version or first > last:
+                return "invalid range"
+        else:
+            ipaddress.ip_network(value, strict=True)
+    except ValueError as err:
+        return str(err)
+    return None
+
+
+def check_ip_version(version):
+    """A validator for a single IP address of one family."""
+    def check(value):
+        return None if as_ip(value, version) else \
+            "not an IPv%d address" % version
+    return check
+
+
+def check_fqdn(value):
+    """Validate a host name."""
+    if re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+                    r"(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+", value):
+        return None
+    return "enter a fully qualified domain name"
+
+
+def default_args(cmd, base, *positional):
+    """Parser defaults for a subcommand, overlaid with the common options."""
+    ns = parser().parse_args([cmd] + list(positional))
+    for key in ("dir", "ca_name", "ca_passphrase_file", "no_import"):
+        setattr(ns, key, getattr(base, key))
+    return ns
+
+
+def cmd_setup(base):
+    """Interactive setup of CA, server and first users."""
+    if not sys.stdin.isatty():
+        die("interactive setup needs a terminal; use the init-ca, server "
+            "and user subcommands instead (see ipsec-x509(8))")
+    print("ipsec x509 setup: press return to accept the [default], "
+          "'-' to clear a default.\n")
+    state = State(base.dir, base.ca_name)
+    state.load()
+    have_ca = os.path.exists(state.path(state.ca_name + ".crt"))
+
+    default_name = default_server_name()
+    fqdn = default_name if "." in default_name else ""
+    if have_ca:
+        print("Using the existing CA '%s' in %s\n"
+              % (state.cfg.get("ca_cn", state.ca_name), state.top))
+        ca = None
+    else:
+        ca = default_args("init-ca", base)
+        guess = default_domain(fqdn) if fqdn else ""
+        ca.org = ask("Organization name (the CA will be '<name> CA')",
+                     state.cfg.get("org") or guess or "Example Org")
+        ca.org = ca.org or None
+
+    srv = default_args("server", base)
+    local4 = local_address()
+    if local4 is not None and is_rfc1918(local4):
+        # Behind a NAT router: clients connect to the router's name, so
+        # that is the server name (certificate, IKE ID and the address in
+        # the profile); the server's own host name is not asked.
+        srv.server_name = ask_required(
+            "This server is behind a NAT router, what is the DNS name "
+            "(FQDN) of the router?", check_fqdn)
+        srv.address = None
+    else:
+        srv.server_name = ask("VPN server host name (FQDN)",
+                              state.cfg.get("server_name") or default_name,
+                              check_hostname)
+        addr4 = ask("Server IPv4 address (left=) clients connect to, or "
+                    "%defaultroute", "%defaultroute",
+                    lambda v: None if v == "%defaultroute"
+                    else check_ip_version(4)(v))
+        srv.address = None if addr4 == "%defaultroute" else addr4
+    guess6 = local_address6()
+    srv.address6 = ask("Server IPv6 address clients connect to",
+                       str(guess6) if guess6 else "",
+                       check_ip_version(6)) or None
+    srv.pool = ask("IPv4 address pool for clients", srv.pool, check_pool)
+    srv.pool6 = ask("IPv6 address pool for clients", srv.pool6, check_pool)
+    # default to this server itself: its address on the default route,
+    # which is the private address when the server is behind NAT
+    own = local_address()
+    srv.dns = ask("Internal DNS server IP address(es), comma separated",
+                  str(own) if own else srv.dns, check_ips).replace(" ", "")
+    dom = default_domain(srv.server_name)
+    srv.domains = ask("Internal domain name(s) for clients, comma separated",
+                      dom).replace(" ", "")
+    srv.vpn_name = ask("VPN name shown on client devices",
+                       "%s VPN" % srv.server_name)
+    srv.crl_uri = ask("CRL URL (for revocation checks)", "") or None
+    existing = os.path.exists(srv.conf)
+    if existing:
+        srv.force = ask_yes_no("%s exists, overwrite it" % srv.conf, False)
+        if not srv.force:
+            die("not overwriting %s" % srv.conf)
+
+    users = ask("User name(s) to create now, comma separated", "",
+                check_usernames)
+    user_list = [u.strip() for u in users.split(",") if u.strip()]
+    email = None
+    if len(user_list) == 1:
+        email = ask("Email address for %s" % user_list[0], "") or None
+
+    print("\nAbout to create:")
+    if ca:
+        print("  CA:       %s CA (%s)" % (ca.org or ca.ca_name, ca.ca_name))
+    print("  server:   %s  v4 %s  v6 %s" % (srv.server_name,
+          srv.address or "-", srv.address6 or "-"))
+    print("  pools:    %s %s" % (srv.pool, srv.pool6 or ""))
+    print("  dns:      %s   domains: %s" % (srv.dns, srv.domains or "-"))
+    print("  config:   %s" % srv.conf)
+    print("  users:    %s" % (", ".join(user_list) or "-"))
+    if not ask_yes_no("Proceed", True):
+        die("aborted")
+    print()
+
+    if ca:
+        cmd_init_ca(ca)
+    cmd_server(srv)
+    if user_list:
+        usr = default_args("user", base, *user_list)
+        usr.email = email
+        cmd_user(usr)
+
+
+def parser():
+    """Build the argument parser."""
+    top = argparse.ArgumentParser(
+        prog="ipsec x509",
+        description="Create CA, server and user certificates, mobileconfig "
+        "profiles and a vpnserver.conf for an IKEv2 VPN")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dir", default=DEFAULT_DIR,
+                        help="state directory (default: %(default)s)")
+    common.add_argument("--ca-name", default="vpnca",
+                        help="CA file name / NSS nickname (default: "
+                        "%(default)s)")
+    common.add_argument("--ca-passphrase-file", metavar="FILE",
+                        help="file holding the passphrase of the CA key")
+    common.add_argument("--no-import", action="store_true",
+                        help="do not touch the NSS database")
+    sub = top.add_subparsers(dest="cmd")
+    sp = sub.add_parser("setup", parents=[common],
+                        help="interactive setup (the default with no "
+                        "command)")
+    sp.set_defaults(func=None)
+
+    sp = sub.add_parser("init-ca", parents=[common], help="create the CA")
+    sp.add_argument("--cn", help="CA common name (default: org + CA)")
+    sp.add_argument("--org", help="organization; the CA CN becomes "
+                    "'<org> CA' and issued certificates inherit it")
+    sp.add_argument("--days", type=int, default=3650,
+                    help="validity in days (default: %(default)s)")
+    sp.add_argument("--force", action="store_true",
+                    help="replace an existing CA")
+    sp.set_defaults(func=cmd_init_ca)
+
+    sp = sub.add_parser("server", parents=[common],
+                        help="create the server certificate and "
+                        "vpnserver.conf")
+    sp.add_argument("server_name", nargs="?", metavar="server_name",
+                    help="server FQDN used as leftid and certificate name "
+                    "(default: this host's FQDN)")
+    sp.add_argument("--address", help="server IP or DNS name clients "
+                    "connect to (default: server name)")
+    sp.add_argument("--pool", default="100.64.1.0/24",
+                    help="client address pool, CIDR or range (default: "
+                    "%(default)s)")
+    sp.add_argument("--pool6", default=random_ula_pool(),
+                    help="IPv6 client address pool (default: a random ULA "
+                    "/112; use '' for IPv4 only)")
+    sp.add_argument("--address6", help="IPv6 address of the server "
+                    "(default: detected from the default route)")
+    sp.add_argument("--ike", default="aes_gcm256-sha2_512-dh20;"
+                    "addke1=ml_kem_768,aes_gcm256-sha2_512-dh20",
+                    help="ike= proposals, '' for the defaults (default: "
+                    "%(default)s)")
+    sp.add_argument("--domains", help="modecfgdomains (default: the "
+                    "domain of the server name)")
+    sp.add_argument("--nat-address",
+                    help="IPv4 address to source NAT the pool to (default: "
+                    "the server address if it is an IP, else masquerade)")
+    sp.add_argument("--nat-conf", default="@@IPSEC_CONFDDIR@@/vpnserver.nft",
+                    help="nftables file to write and load, '' to skip "
+                    "(default: %(default)s)")
+    sp.add_argument("--no-service", action="store_true",
+                    help="do not enable and start ipsec.service (also "
+                    "skipped with --no-import)")
+    sp.add_argument("--sysctl-conf", default=DEFAULT_SYSCTL,
+                    help="sysctl file enabling IP forwarding, which is "
+                    "required and applied if not already on (default: "
+                    "%(default)s, '' to skip)")
+    sp.add_argument("--dns", default="1.1.1.1,9.9.9.9",
+                    help="DNS servers handed to clients (default: "
+                    "%(default)s)")
+    sp.add_argument("--nickname", help="NSS nickname (default: server name)")
+    sp.add_argument("--conf", default=DEFAULT_CONF,
+                    help="config file to write (default: %(default)s)")
+    sp.add_argument("--domain",
+                    help="domain appended to user names (default: parent "
+                    "domain of the server name)")
+    sp.add_argument("--vpn-name", help="name shown on client devices")
+    sp.add_argument("--crl-uri", help="CRL distribution URL; enables "
+                    "crluri= and client revocation checks")
+    sp.add_argument("--org")
+    sp.add_argument("--days", type=int, default=730,
+                    help="validity in days (default: %(default)s)")
+    sp.add_argument("--force", action="store_true",
+                    help="overwrite existing certificate / config")
+    sp.set_defaults(func=cmd_server)
+
+    sp = sub.add_parser("user", parents=[common],
+                        help="create user certificate(s) and mobileconfig")
+    sp.add_argument("users", nargs="+", metavar="user")
+    sp.add_argument("--email")
+    sp.add_argument("--org")
+    sp.add_argument("--days", type=int, default=730,
+                    help="validity in days (default: %(default)s)")
+    sp.add_argument("--ondemand", action="store_true",
+                    help="add a connect-on-demand rule to the mobileconfig "
+                    "(the VPN then connects whenever there is network "
+                    "access)")
+    sp.add_argument("--no-pq", action="store_true",
+                    help="omit the ML-KEM-768 post-quantum key exchange "
+                    "from the mobileconfig")
+    sp.add_argument("--p12-password",
+                    help="PKCS#12 password (default: random)")
+    sp.add_argument("--p12-encryption", choices=("3des", "aes"),
+                    default="3des",
+                    help="3des works on Apple devices (default), aes does "
+                    "not import reliably there")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_user)
+
+    sp = sub.add_parser("import", help="import a .mobileconfig as a client "
+                        "connection (also: ipsec import file.mobileconfig)")
+    sp.add_argument("file", metavar="file.mobileconfig")
+    sp.add_argument("--no-service", action="store_true",
+                    help="do not enable and start ipsec.service")
+    sp.add_argument("--conf-dir", default=DEFAULT_CONFDDIR,
+                    help="where to write <fqdn>.conf "
+                    "(default: %(default)s)")
+    sp.add_argument("--nssdir",
+                    default=os.environ.get("IPSEC_NSSDIR", DEFAULT_NSSDIR),
+                    help="NSS database (default: %(default)s)")
+    sp.set_defaults(func=cmd_import)
+
+    sp = sub.add_parser("revoke", parents=[common],
+                        help="revoke a certificate and update the CRL")
+    sp.add_argument("name")
+    sp.set_defaults(func=cmd_revoke)
+
+    sp = sub.add_parser("crl", parents=[common], help="regenerate the CRL")
+    sp.set_defaults(func=cmd_crl)
+
+    sp = sub.add_parser("list", parents=[common],
+                        help="list issued certificates")
+    sp.set_defaults(func=cmd_list)
+    return top
+
+
+def main():
+    """Entry point."""
+    os.umask(0o077)
+    pars = parser()
+    args = pars.parse_args(sys.argv[1:] or ["setup"])
+    if args.cmd == "setup" or args.func is None:
+        cmd_setup(args)
+    else:
+        args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -396,6 +396,9 @@ DOCKER_PLUTONOFORK ?= --nofork
 # SHELL_BINARY is used for sh scripts shebang
 SHELL_BINARY ?= /bin/sh
 
+# PYTHON_BINARY is used for python scripts shebang
+PYTHON_BINARY ?= /usr/bin/python3
+
 ### misc installation stuff
 
 # what program to use when installing things
@@ -576,6 +579,7 @@ TRANSFORM_VARIABLES = $(SED) \
 			-e 's:@@SD_TYPE@@:$(SD_TYPE):g' \
 			-e 's:@@SD_WATCHDOGSEC@@:$(SD_WATCHDOGSEC):g' \
 			-e 's:@@SHELL_BINARY@@:$(SHELL_BINARY):g' \
+			-e 's:@@PYTHON_BINARY@@:$(PYTHON_BINARY):g' \
 			-e 's:@@USE_DEFAULT_CONNS@@:$(USE_DEFAULT_CONNS):g' \
 			$(TRANSFORMS)
 
